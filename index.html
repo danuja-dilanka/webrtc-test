@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebRTC WSS / SIP Auth & Call Status Debugger</title>
+  <script src="https://cdn.jsdelivr.net/npm/jssip@3.10.0/dist/jssip.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 20px;
+      height: 100vh;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+    h2, h3 { margin: 0 0 6px 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input, select {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 5px;
+      font-size: 13px;
+    }
+    input:focus { outline: none; border-color: var(--accent); }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: none;
+      padding: 8px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      flex: 1;
+    }
+    button:hover { opacity: 0.9; }
+    button.danger { background: #dc2626; }
+    button.success { background: #16a34a; }
+    button.secondary { background: #475569; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .status-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .badge-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 8px;
+      border-radius: 5px;
+      font-size: 11px;
+    }
+    .badge-box span { display: block; color: var(--muted); margin-bottom: 3px; }
+    .badge-box strong { font-size: 12px; color: var(--warn); }
+    .badge-box.ok strong { color: var(--ok); }
+    .badge-box.err strong { color: var(--err); }
+    .log-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    #logs {
+      flex: 1;
+      overflow-y: auto;
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .log-entry { margin-bottom: 6px; border-bottom: 1px dashed #1e293b; padding-bottom: 4px; }
+    .ts { color: #64748b; }
+    .lvl-INFO { color: #38bdf8; }
+    .lvl-OK { color: #22c55e; font-weight: bold; }
+    .lvl-WARN { color: #f59e0b; font-weight: bold; }
+    .lvl-ERR { color: #ef4444; font-weight: bold; }
+    .lvl-SIP { color: #c084fc; }
+    .lvl-ICE { color: #2dd4bf; }
+    @media (max-width: 900px) {
+      body { grid-template-columns: 1fr; height: auto; }
+      #logs { min-height: 450px; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- LEFT CONTROL PANEL -->
+  <div class="panel">
+    <h2>1. WSS & SIP Auth Config</h2>
+    <label>WSS Server URL
+      <input id="wssUrl" type="text" placeholder="wss://pbx.example.com:8089/ws" value="wss://connect.cloudtelecom.lk:8089/ws" />
+    </label>
+    <label>SIP URI (sip:ext@domain)
+      <input id="sipUri" type="text" placeholder="sip:1001@pbx.example.com" />
+    </label>
+    <label>Auth Username (Optional if same as URI user)
+      <input id="authUser" type="text" placeholder="1001" />
+    </label>
+    <label>SIP Password / Secret
+      <input id="sipPass" type="password" placeholder="••••••••" />
+    </label>
+    <label>STUN / TURN Server (Comma-separated)
+      <input id="iceServers" type="text" value="stun:stun.l.google.com:19302" />
+    </label>
+
+    <div class="row">
+      <button id="btnProbeWss" class="secondary">Raw WSS Handshake Test</button>
+      <button id="btnCheckMedia" class="secondary">Test Mic Permissions</button>
+    </div>
+    <div class="row">
+      <button id="btnConnect" class="success">Connect & Register</button>
+      <button id="btnDisconnect" class="danger" disabled>Disconnect</button>
+    </div>
+
+    <hr style="border-color: var(--border); width: 100%;" />
+    <h2>2. Live State & Diagnostics</h2>
+    <div class="status-grid">
+      <div class="badge-box" id="boxWss"><span>WSS Transport</span><strong id="stWss">DISCONNECTED</strong></div>
+      <div class="badge-box" id="boxReg"><span>SIP Auth / Reg</span><strong id="stReg">UNREGISTERED</strong></div>
+      <div class="badge-box" id="boxCall"><span>Call State</span><strong id="stCall">IDLE</strong></div>
+      <div class="badge-box" id="boxIce"><span>ICE / DTLS State</span><strong id="stIce">NONE</strong></div>
+    </div>
+
+    <hr style="border-color: var(--border); width: 100%;" />
+    <h2>3. Test Call Controls</h2>
+    <label>Destination Extension / Number
+      <input id="targetUri" type="text" placeholder="1002 or sip:1002@domain" />
+    </label>
+    <div class="row">
+      <button id="btnCall" class="success" disabled>Dial</button>
+      <button id="btnAnswer" class="success" disabled>Answer</button>
+      <button id="btnHangup" class="danger" disabled>Hangup</button>
+    </div>
+    <audio id="remoteAudio" autoplay playsinline></audio>
+  </div>
+
+  <!-- RIGHT LOG PANEL -->
+  <div class="panel">
+    <div class="log-header">
+      <h2 style="margin:0;">Real-Time Diagnostic & SIP Trace Logs</h2>
+      <div class="row" style="flex:0;">
+        <label style="flex-direction:row; align-items:center; gap:6px; cursor:pointer;">
+          <input type="checkbox" id="chkRawSip" checked /> Raw SIP Frames
+        </label>
+        <button id="btnCopyLogs" class="secondary">Copy Logs</button>
+        <button id="btnExportLogs" class="secondary">Export .txt</button>
+        <button id="btnClearLogs" class="danger">Clear</button>
+      </div>
+    </div>
+    <div id="logs"></div>
+  </div>
+
+  <script>
+    let ua = null;
+    let currentSession = null;
+    let statsInterval = null;
+    const logBuffer = [];
+
+    const $ = (id) => document.getElementById(id);
+
+    function now() {
+      return new Date().toISOString().split('T')[1].replace('Z', '');
+    }
+
+    function log(level, msg, details = null) {
+      const time = now();
+      const detailStr = details
+        ? '\n' + (typeof details === 'object' ? JSON.stringify(details, null, 2) : String(details))
+        : '';
+      const plainLine = `[${time}] [${level}] ${msg}${detailStr}`;
+      logBuffer.push(plainLine);
+
+      const el = document.createElement('div');
+      el.className = 'log-entry';
+      el.innerHTML = `<span class="ts">[${time}]</span> <span class="lvl-${level}">[${level}]</span> ${escapeHtml(msg)}${
+        detailStr ? `<div style="color:#cbd5e1;margin-top:3px;">${escapeHtml(detailStr.trim())}</div>` : ''
+      }`;
+      const container = $('logs');
+      container.appendChild(el);
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+    }
+
+    function setBadge(boxId, textId, text, state = '') {
+      const box = $(boxId);
+      box.className = 'badge-box ' + state;
+      $(textId).textContent = text;
+    }
+
+    function explainSipFailure(cause, response) {
+      const code = response?.status_code;
+      const reason = response?.reason_phrase || cause || 'Unknown';
+      const hints = {
+        401: 'Unauthorized: Check SIP password, authorization_user, or Asterisk/FreeSWITCH auth realm.',
+        403: 'Forbidden: Invalid credentials, wrong domain/realm, ACL IP block, or WebRTC transport disabled on extension.',
+        404: 'Not Found: Extension/AOR does not exist on PBX or dialplan context is missing.',
+        408: 'Request Timeout: Firewall/NAT dropped UDP/WSS packets or server did not respond in time.',
+        480: 'Temporarily Unavailable: Target extension is offline/unregistered or DND enabled.',
+        486: 'Busy Here: Callee rejected call or line is busy.',
+        488: 'Not Acceptable Here: Codec mismatch or SDP/DTLS/SRTP configuration error (check AVPF/DTLS on PBX).',
+        500: 'Server Internal Error: PBX dialplan or backend script crashed.',
+        503: 'Service Unavailable: Trunk down, max channels reached, or SIP service overloaded.'
+      };
+      return `SIP ${code || 'ERR'} (${reason}) -> ${hints[code] || 'Check raw SIP headers and PBX console logs.'}`;
+    }
+
+    // 1. Raw WebSocket Handshake Test (bypasses SIP to isolate TLS/Cert/Proxy/Port issues)
+    $('btnProbeWss').addEventListener('click', () => {
+      const url = $('wssUrl').value.trim();
+      if (!url) return log('ERR', 'WSS URL is empty.');
+      log('INFO', `Opening raw WebSocket probe to ${url} with subprotocol "sip"...`);
+      const t0 = performance.now();
+      try {
+        const ws = new WebSocket(url, ['sip']);
+        ws.onopen = () => {
+          const ms = Math.round(performance.now() - t0);
+          log('OK', `Raw WSS Handshake SUCCEEDED in ${ms}ms! TLS cert, port, and subprotocol "sip" are valid.`);
+          ws.close(1000, 'Probe complete');
+        };
+        ws.onerror = () => {
+          log('ERR', 'Raw WSS Handshake FAILED (onerror). Possible causes: Self-signed/expired SSL cert, wrong port, Nginx/Cloudflare proxy missing Upgrade headers, or firewall block.');
+        };
+        ws.onclose = (e) => {
+          log('INFO', `Raw WSS closed | Code: ${e.code} | Clean: ${e.wasClean} | Reason: "${e.reason || 'none'}"`);
+        };
+      } catch (err) {
+        log('ERR', 'WebSocket constructor threw exception:', err.message);
+      }
+    });
+
+    // 2. Microphone & WebRTC Hardware Check
+    $('btnCheckMedia').addEventListener('click', async () => {
+      log('INFO', 'Requesting getUserMedia({ audio: true })...');
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const tracks = stream.getAudioTracks();
+        log('OK', `Mic access granted. Active device: "${tracks[0]?.label || 'Default'}"`);
+        tracks.forEach((t) => t.stop());
+      } catch (err) {
+        log('ERR', `Mic permission/hardware error (${err.name}): ${err.message}`);
+      }
+    });
+
+    // 3. Connect & Register SIP UA
+    $('btnConnect').addEventListener('click', () => {
+      const wssUrl = $('wssUrl').value.trim();
+      const sipUri = $('sipUri').value.trim();
+      const authUser = $('authUser').value.trim();
+      const password = $('sipPass').value;
+
+      if (!wssUrl || !sipUri || !password) {
+        return log('ERR', 'WSS URL, SIP URI, and Password are required.');
+      }
+
+      if (ua) {
+        ua.stop();
+        ua = null;
+      }
+
+      // Hook JsSIP debug output into our log panel
+      JsSIP.debug.enable('JsSIP:*');
+      const origLog = console.log;
+      const origWarn = console.warn;
+      const origErr = console.error;
+      console.debug = console.log = (...args) => {
+        const text = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
+        if (text.includes('JsSIP:')) {
+          if ($('chkRawSip').checked || !text.includes('Transport')) {
+            log('SIP', text.replace(/%c/g, ''));
+          }
+        }
+        origLog.apply(console, args);
+      };
+      console.warn = (...args) => {
+        log('WARN', args.join(' '));
+        origWarn.apply(console, args);
+      };
+      console.error = (...args) => {
+        log('ERR', args.join(' '));
+        origErr.apply(console, args);
+      };
+
+      const socket = new JsSIP.WebSocketInterface(wssUrl);
+      const config = {
+        sockets: [socket],
+        uri: sipUri,
+        password: password,
+        authorization_user: authUser || undefined,
+        register: true,
+        register_expires: 120,
+        session_timers: false
+      };
+
+      log('INFO', 'Initializing JsSIP UA...', { wssUrl, sipUri, authorization_user: config.authorization_user || '(from URI)' });
+      ua = new JsSIP.UA(config);
+
+      ua.on('connecting', (e) => {
+        setBadge('boxWss', 'stWss', 'CONNECTING...', '');
+        log('INFO', `WSS connecting to ${e.socket.url}...`);
+      });
+
+      ua.on('connected', (e) => {
+        setBadge('boxWss', 'stWss', 'CONNECTED', 'ok');
+        log('OK', `WSS connected to ${e.socket.url}`);
+      });
+
+      ua.on('disconnected', (e) => {
+        setBadge('boxWss', 'stWss', `CLOSED (${e.code || 'ERR'})`, 'err');
+        setBadge('boxReg', 'stReg', 'UNREGISTERED', 'err');
+        log('ERR', 'WSS disconnected', { error: e.error, code: e.code, reason: e.reason });
+        toggleConnectedButtons(false);
+      });
+
+      ua.on('registered', (e) => {
+        setBadge('boxReg', 'stReg', '200 OK REGISTERED', 'ok');
+        log('OK', `SIP Registration succeeded! Expires: ${e.response?.getHeader('Expires') || 'default'}s`);
+        toggleConnectedButtons(true);
+      });
+
+      ua.on('unregistered', (e) => {
+        setBadge('boxReg', 'stReg', 'UNREGISTERED', '');
+        log('WARN', 'SIP Unregistered', e.cause || '');
+      });
+
+      ua.on('registrationFailed', (e) => {
+        const diag = explainSipFailure(e.cause, e.response);
+        setBadge('boxReg', 'stReg', `AUTH FAILED (${e.response?.status_code || e.cause})`, 'err');
+        log('ERR', `SIP Registration/Auth Failed: ${diag}`, {
+          cause: e.cause,
+          statusCode: e.response?.status_code,
+          reasonPhrase: e.response?.reason_phrase,
+          wwwAuthenticate: e.response?.getHeader('WWW-Authenticate')
+        });
+      });
+
+      ua.on('newRTCSession', (e) => {
+        const session = e.session;
+        currentSession = session;
+        log('INFO', `New RTC Session | Direction: ${session.direction} | Remote: ${session.remote_identity.uri.toString()}`);
+
+        if (session.direction === 'incoming') {
+          setBadge('boxCall', 'stCall', 'INCOMING RINGING', '');
+          $('btnAnswer').disabled = false;
+          $('btnHangup').disabled = false;
+        }
+
+        bindSessionEvents(session);
+      });
+
+      ua.start();
+      $('btnDisconnect').disabled = false;
+    });
+
+    $('btnDisconnect').addEventListener('click', () => {
+      if (ua) {
+        log('INFO', 'Stopping UA and unregistering...');
+        ua.stop();
+        ua = null;
+      }
+      toggleConnectedButtons(false);
+      $('btnDisconnect').disabled = true;
+    });
+
+    function toggleConnectedButtons(connected) {
+      $('btnCall').disabled = !connected;
+    }
+
+    function getIceConfig() {
+      const raw = $('iceServers').value.split(',').map((s) => s.trim()).filter(Boolean);
+      return { iceServers: raw.map((urls) => ({ urls })) };
+    }
+
+    // 4. Outbound Call
+    $('btnCall').addEventListener('click', () => {
+      const target = $('targetUri').value.trim();
+      if (!target || !ua) return log('ERR', 'Enter a target extension/URI first.');
+
+      log('INFO', `Initiating outbound call to ${target}...`);
+      setBadge('boxCall', 'stCall', 'DIALING...', '');
+
+      ua.call(target, {
+        mediaConstraints: { audio: true, video: false },
+        pcConfig: getIceConfig()
+      });
+
+      $('btnHangup').disabled = false;
+      $('btnCall').disabled = true;
+    });
+
+    // 5. Answer Incoming Call
+    $('btnAnswer').addEventListener('click', () => {
+      if (!currentSession) return;
+      log('INFO', 'Answering incoming call...');
+      currentSession.answer({
+        mediaConstraints: { audio: true, video: false },
+        pcConfig: getIceConfig()
+      });
+      $('btnAnswer').disabled = true;
+    });
+
+    // 6. Hangup
+    $('btnHangup').addEventListener('click', () => {
+      if (currentSession) {
+        log('INFO', 'Terminating call...');
+        currentSession.terminate();
+      }
+    });
+
+    function bindSessionEvents(session) {
+      session.on('peerconnection', (e) => {
+        const pc = e.peerconnection;
+        log('ICE', 'RTCPeerConnection created.');
+
+        pc.oniceconnectionstatechange = () => {
+          const state = pc.iceConnectionState;
+          const badgeState = ['connected', 'completed'].includes(state) ? 'ok' : ['failed', 'disconnected'].includes(state) ? 'err' : '';
+          setBadge('boxIce', 'stIce', state.toUpperCase(), badgeState);
+          log('ICE', `iceConnectionState -> ${state}`);
+          if (state === 'failed') {
+            log('ERR', 'ICE FAILED: Media path blocked by symmetric NAT/firewall or missing TURN server.');
+          }
+        };
+
+        pc.onicegatheringstatechange = () => log('ICE', `iceGatheringState -> ${pc.iceGatheringState}`);
+        pc.onsignalingstatechange = () => log('ICE', `signalingState -> ${pc.signalingState}`);
+        pc.onconnectionstatechange = () => log('ICE', `peerConnectionState -> ${pc.connectionState}`);
+
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate) {
+            log('ICE', `Local Candidate: ${ev.candidate.candidate}`);
+          } else {
+            log('ICE', 'ICE candidate gathering complete.');
+          }
+        };
+
+        pc.ontrack = (ev) => {
+          log('OK', `Remote media track received (${ev.track.kind}). Attaching to audio element.`);
+          $('remoteAudio').srcObject = ev.streams[0];
+        };
+      });
+
+      session.on('progress', (e) => {
+        setBadge('boxCall', 'stCall', `RINGING (${e.response?.status_code || 180})`, '');
+        log('INFO', `Call progress: ${e.response?.status_code} ${e.response?.reason_phrase}`);
+      });
+
+      session.on('accepted', () => {
+        setBadge('boxCall', 'stCall', 'IN CALL (200 OK)', 'ok');
+        log('OK', 'Call answered/accepted (200 OK).');
+        startRtpStats(session.connection);
+      });
+
+      session.on('confirmed', () => {
+        log('OK', 'ACK confirmed. Two-way signaling established.');
+      });
+
+      session.on('ended', (e) => {
+        setBadge('boxCall', 'stCall', `ENDED (${e.cause})`, '');
+        log('INFO', `Call ended | Originator: ${e.originator} | Cause: ${e.cause}`);
+        cleanupCall();
+      });
+
+      session.on('failed', (e) => {
+        const diag = explainSipFailure(e.cause, e.message);
+        setBadge('boxCall', 'stCall', `FAILED (${e.cause})`, 'err');
+        log('ERR', `Call Failed | Originator: ${e.originator} | ${diag}`, {
+          cause: e.cause,
+          statusCode: e.message?.status_code,
+          reasonPhrase: e.message?.reason_phrase
+        });
+        cleanupCall();
+      });
+    }
+
+    function startRtpStats(pc) {
+      if (!pc) return;
+      clearInterval(statsInterval);
+      statsInterval = setInterval(async () => {
+        const stats = await pc.getStats();
+        stats.forEach((report) => {
+          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+            log('ICE', `RTP Inbound Audio | Packets: ${report.packetsReceived} | Lost: ${report.packetsLost} | Jitter: ${report.jitter}`);
+          }
+          if (report.type === 'outbound-rtp' && report.kind === 'audio') {
+            log('ICE', `RTP Outbound Audio | Packets: ${report.packetsSent} | Bytes: ${report.bytesSent}`);
+          }
+        });
+      }, 5000);
+    }
+
+    function cleanupCall() {
+      clearInterval(statsInterval);
+      currentSession = null;
+      $('btnAnswer').disabled = true;
+      $('btnHangup').disabled = true;
+      $('btnCall').disabled = !ua?.isRegistered();
+    }
+
+    // Log Utility Buttons
+    $('btnClearLogs').addEventListener('click', () => {
+      $('logs').innerHTML = '';
+      logBuffer.length = 0;
+    });
+
+    $('btnCopyLogs').addEventListener('click', () => {
+      navigator.clipboard.writeText(logBuffer.join('\n'));
+      log('INFO', 'Logs copied to clipboard.');
+    });
+
+    $('btnExportLogs').addEventListener('click', () => {
+      const blob = new Blob([logBuffer.join('\n')], { type: 'text/plain' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `webrtc-debug-${Date.now()}.txt`;
+      a.click();
+    });
+
+    log('INFO', 'Debugger ready. Run "Raw WSS Handshake Test" first to verify TLS/WebSocket, then "Connect & Register".');
+  </script>
+</body>
+</html>
